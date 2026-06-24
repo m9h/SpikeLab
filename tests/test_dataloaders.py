@@ -768,6 +768,84 @@ class TestNWBFileMetadata:
             loaders.load_spikedata_from_nwb(path, prefer_pynwb=True)
 
 
+def _write_nwb_peak_channel_fixture(path: str) -> None:
+    """Allen-style NWB: sparse, non-contiguous electrode ids + a
+    ``peak_channel_id`` units column referencing electrodes by *id*.
+
+    Real OpenScope/IBL mouse Neuropixels sessions ship multi-probe
+    electrode tables whose ids are NOT ``0..N-1`` (max id far exceeds
+    the row count) and link units to a single peak channel via the
+    scalar ``peak_channel_id`` column rather than the ``electrodes``
+    DynamicTableRegion. The id/row divergence is what made the loader
+    return ``unit_locations is None``: it keyed ``electrodes_by_channel``
+    by row index but resolved the unit's reference to an id.
+    """
+    from datetime import datetime, timezone
+
+    import numpy as np
+    from pynwb import NWBFile, NWBHDF5IO
+    from pynwb.file import Subject
+
+    nwb = NWBFile(
+        session_description="peak channel test",
+        identifier="fixture-uuid-peak",
+        session_start_time=datetime(2026, 6, 23, 12, 0, 0, tzinfo=timezone.utc),
+    )
+    nwb.subject = Subject(subject_id="m_allen", species="Mus musculus")
+    device = nwb.create_device(name="probeA")
+    eg = nwb.create_electrode_group(
+        name="probeA", description="d", location="VISp", device=device
+    )
+    # Three electrodes with deliberately sparse, non-row-aligned ids:
+    # ids 0, 1000, 2000 occupy rows 0, 1, 2.
+    locations = ["VISp", "CA1", "LGd"]
+    coords = [(100.0, 200.0, 300.0), (400.0, 500.0, 600.0), (700.0, 800.0, 900.0)]
+    elec_ids = [0, 1000, 2000]
+    for eid, loc, (x, y, z) in zip(elec_ids, locations, coords):
+        nwb.add_electrode(id=eid, location=loc, group=eg, x=x, y=y, z=z)
+    nwb.add_unit_column(name="peak_channel_id", description="peak electrode id")
+    # Unit 0 -> electrode id 2000 (row 2); unit 1 -> electrode id 1000 (row 1).
+    nwb.add_unit(spike_times=[0.1, 0.5], peak_channel_id=2000)
+    nwb.add_unit(spike_times=[0.2, 0.6], peak_channel_id=1000)
+    with NWBHDF5IO(path, mode="w") as io:
+        io.write(nwb)
+
+
+@skip_no_pynwb
+class TestNWBPeakChannelLocations:
+    """Generic unit-locations population for Allen-style NWB.
+
+    Regression coverage for the ``unit_locations is None`` bug on
+    OpenScope mouse Neuropixels sessions: the loader must (1) recognise
+    ``peak_channel_id`` as an electrode reference and (2) resolve
+    ``electrodes_by_channel`` by electrode *id* (not row index) so the
+    per-unit 3D coords / region label populate even when ids are sparse.
+    """
+
+    def test_peak_channel_id_populates_unit_locations(self, tmp_path):
+        path = str(tmp_path / "peak.nwb")
+        _write_nwb_peak_channel_fixture(path)
+
+        sd = loaders.load_spikedata_from_nwb(path, prefer_pynwb=True)
+
+        # electrodes_by_channel is keyed by electrode id, not row index.
+        ebc = sd.metadata["electrodes_by_channel"]
+        assert set(ebc.keys()) == {0, 1000, 2000}
+        assert ebc[2000]["location"] == "LGd"
+
+        # Both units resolve their peak electrode -> 3D coords + region.
+        assert sd.unit_locations is not None
+        assert sd.unit_locations.shape == (2, 3)
+        np.testing.assert_allclose(sd.unit_locations[0], [700.0, 800.0, 900.0])
+        np.testing.assert_allclose(sd.unit_locations[1], [400.0, 500.0, 600.0])
+
+        assert sd.electrodes is not None
+        assert list(sd.electrodes) == [2000, 1000]
+
+        assert sd.neuron_attributes[0]["location_label"] == "LGd"
+        assert sd.neuron_attributes[1]["location_label"] == "CA1"
+
+
 @skip_no_pynwb
 class TestLoadSpikedataFromDandi:
     """Tests for ``load_spikedata_from_dandi`` and ``list_dandi_assets``.

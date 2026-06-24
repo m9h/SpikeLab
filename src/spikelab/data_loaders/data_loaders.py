@@ -755,6 +755,15 @@ def _read_nwb_electrodes(nwbfile) -> dict:
     ``"CA1"``, ``"primary visual cortex"``) — kept verbatim; the
     consumer (e.g. gateway ingestion) resolves to a canonical ontology
     ID.
+
+    The dict is keyed by the electrodes table's **id** column, not its
+    row index. For most files these coincide (ids ``0..N-1``), but
+    Allen-style multi-probe NWB (e.g. OpenScope mouse Neuropixels) ships
+    sparse, non-contiguous electrode ids (``max id`` far exceeds the row
+    count) that differ from the row index for the majority of rows. The
+    units table references electrodes by *id* (``peak_channel_id`` or a
+    DynamicTableRegion whose dereferenced index is the id), so keying by
+    id is what makes the per-unit location lookup resolve correctly.
     """
     table = getattr(nwbfile, "electrodes", None)
     if table is None:
@@ -764,6 +773,15 @@ def _read_nwb_electrodes(nwbfile) -> dict:
     except (TypeError, ValueError):
         return {}
     cols = set(getattr(table, "colnames", ()) or ())
+    # Electrode ids, falling back to row index when the id column is
+    # unreadable (keeps the historical row-keyed behaviour for files
+    # whose ids genuinely are ``0..N-1``).
+    try:
+        elec_ids = [int(v) for v in np.asarray(getattr(table, "id")[:])]
+        if len(elec_ids) != n_rows:
+            elec_ids = list(range(n_rows))
+    except Exception:
+        elec_ids = list(range(n_rows))
     out: Dict[int, dict] = {}
     for i in range(n_rows):
         entry: Dict[str, object] = {}
@@ -782,7 +800,7 @@ def _read_nwb_electrodes(nwbfile) -> dict:
                     entry[coord] = v
         # Even an empty entry is recorded — the consumer needs the full
         # set of channel ids to build a layout description.
-        out[i] = entry
+        out[elec_ids[i]] = entry
     return out
 
 
@@ -994,7 +1012,22 @@ def load_spikedata_from_nwb(
                     trains.append(stimes * 1e3)
                     attr = {"unit_id": row.Index}
                     electrode_id = None
-                    for col in ("electrodes", "electrode_group", "channel", "ch"):
+                    # ``peak_channel_id`` / ``peak_channel`` are scalar
+                    # electrode *id* references used by Allen-style NWB
+                    # (OpenScope/IBL Neuropixels). They are checked before
+                    # the DynamicTableRegion columns because those files
+                    # carry a full per-unit waveform ``electrodes`` set
+                    # (hundreds of channels) whose first row is electrode
+                    # 0 for every unit — not the peak. The scalar peak id
+                    # is the correct single-channel location.
+                    for col in (
+                        "peak_channel_id",
+                        "peak_channel",
+                        "electrodes",
+                        "electrode_group",
+                        "channel",
+                        "ch",
+                    ):
                         if col in df.columns:
                             val = getattr(row, col, None)
                             if val is not None:
