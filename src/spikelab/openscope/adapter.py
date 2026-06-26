@@ -257,6 +257,51 @@ def _attach_running(sd, nwb, rate_hz: float = 50.0) -> Optional[dict]:
     }
 
 
+# Allen QC columns worth carrying onto units so SpikeLab curation can use
+# the precomputed values (e.g. curate_by_snr / curate_by_isi_violations
+# check neuron_attributes before recomputing from raw data — which these
+# sorted-only NWB files don't ship). Kept verbatim under the NWB names.
+_QC_COLUMNS = (
+    "snr",
+    "isi_violations",
+    "firing_rate",
+    "presence_ratio",
+    "amplitude_cutoff",
+    "quality",
+    "isolation_distance",
+    "l_ratio",
+    "d_prime",
+    "nn_hit_rate",
+    "nn_miss_rate",
+)
+
+
+def _attach_qc_metrics(sd, nwb) -> dict:
+    """Copy precomputed Allen QC metrics from the units table into
+    neuron_attributes (verbatim under their NWB names). Returns the list
+    of columns carried."""
+    units = nwb.units
+    cols = list(units.colnames)
+    present = [c for c in _QC_COLUMNS if c in cols]
+    if not present or sd.N != len(units):
+        return {"carried": []}
+    if sd.neuron_attributes is None:
+        sd.neuron_attributes = [{} for _ in range(sd.N)]
+    for c in present:
+        try:
+            vals = np.asarray(units[c][:])
+        except Exception:
+            continue
+        for i in range(sd.N):
+            v = vals[i]
+            try:
+                attr_val = float(v)
+            except (TypeError, ValueError):
+                attr_val = v
+            sd.neuron_attributes[i][c] = attr_val
+    return {"carried": present}
+
+
 def enrich_spikedata(
     sd,
     nwb_or_path: Union[str, "object"],
@@ -281,7 +326,11 @@ def enrich_spikedata(
     Returns:
         sd (SpikeData): The same object, with:
             * ``neuron_attributes[i]`` gaining ``ccf_x/ccf_y/ccf_z``
-              (µm, NaN if unregistered), ``region``, ``peak_channel``.
+              (µm, NaN if unregistered), ``region``, ``peak_channel``,
+              and any precomputed Allen QC metrics present on the units
+              table (``snr``, ``isi_violations``, ``firing_rate``, ... —
+              so ``curate_by_snr``/``curate_by_isi_violations`` use the
+              stored values instead of needing raw waveforms).
             * ``metadata["stim_table"]``: pandas DataFrame of stimulus
               presentations (``start_ms``/``stop_ms`` + visual cols +
               ``block`` + ``oddball``), or absent if none.
@@ -298,8 +347,10 @@ def enrich_spikedata(
         has_units = getattr(nwb, "units", None) is not None and len(nwb.units) > 0
         if has_units:
             summary["ccf"] = _attach_ccf(sd, nwb)
+            summary["qc"] = _attach_qc_metrics(sd, nwb)
         else:
             summary["ccf"] = {"note": "no units in session"}
+            summary["qc"] = {"carried": []}
             logger.info("openscope: no units in session — CCF skipped")
 
         stim, onsets = _build_stim_table(nwb)
