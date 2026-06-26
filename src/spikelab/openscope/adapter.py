@@ -176,9 +176,15 @@ def _oddball_labels(stim) -> np.ndarray:
         idx = np.where(mask)[0]
         for j in idx:
             v = ori[j]
-            if not np.isfinite(float(v)) if v is not None else True:
+            if v is None:
                 continue
-            labels[j] = "standard" if float(v) == float(standard) else "deviant"
+            try:
+                vf = float(v)
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(vf):
+                continue  # NaN orientation (e.g. blank sweep) stays "none"
+            labels[j] = "standard" if vf == float(standard) else "deviant"
     return labels
 
 
